@@ -175,12 +175,66 @@
         }
     }
 
+    function startApiHealthMonitor() {
+        const banner = document.getElementById("globalApiStatusBanner");
+        const textEl = document.getElementById("globalApiStatusText");
+        const retryBtn = document.getElementById("globalApiRetryBtn");
+        if (!banner || !textEl) return;
+
+        let wasOffline = false;
+        let checkTimer = null;
+
+        async function checkHealth() {
+            if (checkTimer) {
+                clearTimeout(checkTimer);
+                checkTimer = null;
+            }
+
+            let ready = false;
+            try {
+                const res = await fetch("/api/auth/api-status", { cache: "no-store" });
+                if (res.ok) {
+                    const data = await res.json();
+                    ready = Boolean(data && data.ready);
+                }
+            } catch {
+                ready = false;
+            }
+
+            if (ready) {
+                banner.style.display = "none";
+                if (wasOffline) {
+                    wasOffline = false;
+                    if (typeof toastr !== "undefined") {
+                        toastr.success("Backend API is back online.");
+                    }
+                }
+                checkTimer = setTimeout(checkHealth, 30000);
+            } else {
+                wasOffline = true;
+                textEl.textContent = "Backend API is offline or waking up (Render cold start may take 30–50s)... Retrying automatically.";
+                banner.style.display = "flex";
+                checkTimer = setTimeout(checkHealth, 4000);
+            }
+        }
+
+        if (retryBtn) {
+            retryBtn.addEventListener("click", () => {
+                textEl.textContent = "Checking backend API connection...";
+                checkHealth();
+            });
+        }
+
+        checkHealth();
+    }
+
     document.addEventListener("DOMContentLoaded", function () {
         updateClock();
         setInterval(updateClock, 1000);
         loadUserProfile();
         setupNavigationAndLogout();
         startSignalR();
+        startApiHealthMonitor();
         window.SerialLogHub.refreshBattery();
     });
 })();

@@ -25,19 +25,22 @@ public class HomeController : Controller
     private readonly IHubContext<NotificationHub> _hubContext;
     private readonly UserConnectionManager _connectionManager;
     private readonly IConfiguration _configuration;
+    private readonly ApiWarmupHostedService? _warmupService;
 
     public HomeController(
         ILogger<HomeController> logger,
         ApiClientService apiClient,
         IHubContext<NotificationHub> hubContext,
         UserConnectionManager connectionManager,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        ApiWarmupHostedService? warmupService = null)
     {
         _logger = logger;
         _apiClient = apiClient;
         _hubContext = hubContext;
         _connectionManager = connectionManager;
         _configuration = configuration;
+        _warmupService = warmupService;
     }
 
     private string? CurrentUserEmail => User.Identity?.IsAuthenticated == true ? User.Identity.Name : null;
@@ -55,6 +58,7 @@ public class HomeController : Controller
     [Authorize]
     public async Task<IActionResult> Index(CancellationToken ct)
     {
+        _warmupService?.TriggerImmediateWarmup();
         var availablePorts = await GetUserPortsAsync(ct);
         var model = new SerialPortModel
         {
