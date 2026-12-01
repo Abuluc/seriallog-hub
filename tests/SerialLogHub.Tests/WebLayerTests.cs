@@ -1,4 +1,6 @@
+using System.Net;
 using System.Security.Claims;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -112,5 +114,106 @@ public sealed class WebLayerTests
         Assert.Equal("device:alice@example.com:COM99", aliceDeviceGroup);
         Assert.Equal("device:bob@example.com:COM99", bobDeviceGroup);
         Assert.NotEqual(aliceDeviceGroup, bobDeviceGroup);
+    }
+
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, int, HttpResponseMessage> _responder;
+        public int CallCount { get; private set; }
+
+        public StubHttpMessageHandler(Func<HttpRequestMessage, int, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return Task.FromResult(_responder(request, CallCount));
+        }
+    }
+
+    [Fact]
+    public async Task ApiClientService_LoginAsync_RetriesTransient503ColdStartAndSucceeds()
+    {
+        var handler = new StubHttpMessageHandler((_, attempt) =>
+        {
+            if (attempt < 3)
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"email\":\"demo@serialloghub.local\",\"operatorToken\":\"tok\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://example.test/api/") };
+        var config = new ConfigurationBuilder().Build();
+        var service = new ApiClientService(httpClient, config, NullLogger<ApiClientService>.Instance, retryBaseDelay: TimeSpan.FromMilliseconds(10));
+
+        var (success, content) = await service.LoginAsync(new UserModel
+        {
+            Email = "demo@serialloghub.local",
+            HashedPassword = "Demo1234!"
+        });
+
+        Assert.True(success);
+        Assert.Equal(3, handler.CallCount);
+        Assert.Contains("demo@serialloghub.local", content);
+    }
+
+    [Fact]
+    public async Task ApiClientService_LoginAsync_DoesNotRetry401Unauthorized()
+    {
+        var handler = new StubHttpMessageHandler((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("Incorrect password.", Encoding.UTF8, "text/plain")
+            });
+
+        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://example.test/api/") };
+        var config = new ConfigurationBuilder().Build();
+        var service = new ApiClientService(httpClient, config, NullLogger<ApiClientService>.Instance, retryBaseDelay: TimeSpan.FromMilliseconds(10));
+
+        var (success, content) = await service.LoginAsync(new UserModel
+        {
+            Email = "demo@serialloghub.local",
+            HashedPassword = "WrongPassword!"
+        });
+
+        Assert.False(success);
+        Assert.Equal(1, handler.CallCount);
+        Assert.Equal("Incorrect password.", content);
+    }
+
+    [Fact]
+    public async Task ApiClientService_CheckApiHealthAsync_ReportsReadyAndUnreadyAccurately()
+    {
+        var readyHandler = new StubHttpMessageHandler((req, _) =>
+        {
+            Assert.EndsWith("/api/health", req.RequestUri?.ToString());
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"Healthy\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var readyClient = new HttpClient(readyHandler) { BaseAddress = new Uri("https://example.test/api/") };
+        var config = new ConfigurationBuilder().Build();
+        var readyService = new ApiClientService(readyClient, config, NullLogger<ApiClientService>.Instance);
+
+        var readyRes = await readyService.CheckApiHealthAsync();
+        Assert.True(readyRes.IsReady);
+        Assert.Equal(200, readyRes.StatusCode);
+
+        var wakingHandler = new StubHttpMessageHandler((_, _) => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        using var wakingClient = new HttpClient(wakingHandler) { BaseAddress = new Uri("https://example.test/api/") };
+        var wakingService = new ApiClientService(wakingClient, config, NullLogger<ApiClientService>.Instance);
+
+        var wakingRes = await wakingService.CheckApiHealthAsync();
+        Assert.False(wakingRes.IsReady);
+        Assert.Equal(503, wakingRes.StatusCode);
     }
 }

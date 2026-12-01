@@ -44,7 +44,7 @@ builder.Services.AddRateLimiter(options =>
             }));
 });
 
-builder.Services.AddHttpClient<ApiClientService>((sp, client) =>
+static void ConfigureApiClientDefaults(IServiceProvider sp, HttpClient client, TimeSpan timeout)
 {
     var config = sp.GetRequiredService<IConfiguration>();
     string baseUrl = config["ApiSettings:BaseUrl"] ?? "http://localhost:8080/api/";
@@ -54,6 +54,7 @@ builder.Services.AddHttpClient<ApiClientService>((sp, client) =>
     }
 
     client.BaseAddress = new Uri(baseUrl);
+    client.Timeout = timeout;
     client.DefaultRequestHeaders.Accept.Clear();
     client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
@@ -62,7 +63,16 @@ builder.Services.AddHttpClient<ApiClientService>((sp, client) =>
     {
         client.DefaultRequestHeaders.Add("X-API-KEY", apiKey);
     }
-});
+}
+
+builder.Services.AddHttpClient<ApiClientService>((sp, client) =>
+    ConfigureApiClientDefaults(sp, client, TimeSpan.FromSeconds(75)));
+
+builder.Services.AddHttpClient("ApiWarmup", (sp, client) =>
+    ConfigureApiClientDefaults(sp, client, TimeSpan.FromSeconds(65)));
+
+builder.Services.AddSingleton<ApiWarmupHostedService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiWarmupHostedService>());
 
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>

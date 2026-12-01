@@ -30,6 +30,16 @@ public class AuthController : ControllerBase
         _logger = logger;
     }
 
+    [HttpGet("api-status")]
+    public async Task<IActionResult> GetApiStatus(CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
+
+        var (isReady, _, message) = await _apiClient.CheckApiHealthAsync(timeoutCts.Token);
+        return Ok(new { ready = isReady, message });
+    }
+
     [HttpPost("register")]
     public async Task<IActionResult> Register([FromBody] UserModel model, CancellationToken ct)
     {

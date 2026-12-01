@@ -101,6 +101,57 @@
             margin-top: 6px;
         }
         .btn-primary:hover { background: #1d4ed8; }
+        .btn-primary:disabled { background: #93c5fd; cursor: not-allowed; }
+        .api-status-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 8px 12px;
+            margin-bottom: 16px;
+            border-radius: 8px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            background: #fffbeb;
+            border: 1px solid #fde68a;
+            color: #92400e;
+        }
+        .api-status-bar.ready {
+            background: #f0fdf4;
+            border-color: #bbf7d0;
+            color: #166534;
+        }
+        .api-status-bar.offline {
+            background: #fef2f2;
+            border-color: #fecaca;
+            color: #991b1b;
+        }
+        .api-status-left { display: flex; align-items: center; gap: 8px; }
+        .api-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #f59e0b;
+            flex-shrink: 0;
+            animation: slhPulse 1.4s infinite ease-in-out;
+        }
+        .api-status-bar.ready .api-dot { background: #16a34a; animation: none; }
+        .api-status-bar.offline .api-dot { background: #dc2626; animation: none; }
+        .api-retry-btn {
+            border: 1px solid currentColor;
+            background: transparent;
+            color: inherit;
+            border-radius: 6px;
+            padding: 2px 8px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            cursor: pointer;
+            display: none;
+        }
+        @@keyframes slhPulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.4; transform: scale(0.85); }
+        }
         .demo-banner {
             margin-top: 16px;
             padding: 12px 14px;
@@ -143,6 +194,14 @@
         </div>
 
         <div class="auth-body">
+            <div id="apiStatusBar" class="api-status-bar">
+                <div class="api-status-left">
+                    <span class="api-dot"></span>
+                    <span id="apiStatusText">Connecting to backend API (waking service if asleep)...</span>
+                </div>
+                <button type="button" id="apiRetryBtn" class="api-retry-btn">Retry</button>
+            </div>
+
             <!-- Login -->
             <div id="loginPanel" class="panel active">
                 <form id="loginFormAction">
@@ -154,7 +213,7 @@
                         <label for="loginPassword">Password</label>
                         <input type="password" id="loginPassword" class="form-control" placeholder="Enter password" required />
                     </div>
-                    <button type="submit" class="btn-primary">Sign In</button>
+                    <button type="submit" id="loginSubmitBtn" class="btn-primary">Sign In</button>
                 </form>
 
                 @if (demoEnabled)
@@ -219,12 +278,66 @@
             });
         }
 
+        const apiStatusBar = document.getElementById("apiStatusBar");
+        const apiStatusText = document.getElementById("apiStatusText");
+        const apiRetryBtn = document.getElementById("apiRetryBtn");
+        let statusAttempts = 0;
+        let statusTimer = null;
+
+        async function pollApiStatus() {
+            statusAttempts++;
+            try {
+                const res = await fetch("/api/auth/api-status", { cache: "no-store" });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.ready) {
+                        apiStatusBar.classList.remove("offline");
+                        apiStatusBar.classList.add("ready");
+                        apiStatusText.textContent = "Backend API Online";
+                        apiRetryBtn.style.display = "none";
+                        return;
+                    }
+                }
+            } catch {
+                // Keep waking state
+            }
+
+            if (statusAttempts < 25) {
+                apiStatusBar.classList.remove("ready", "offline");
+                apiStatusText.textContent = `Waking backend API (${statusAttempts}/25)...`;
+                apiRetryBtn.style.display = "none";
+                statusTimer = setTimeout(pollApiStatus, 3000);
+            } else {
+                apiStatusBar.classList.remove("ready");
+                apiStatusBar.classList.add("offline");
+                apiStatusText.textContent = "Backend API is taking longer than expected.";
+                apiRetryBtn.style.display = "inline-block";
+            }
+        }
+
+        if (apiRetryBtn) {
+            apiRetryBtn.addEventListener("click", function () {
+                statusAttempts = 0;
+                if (statusTimer) clearTimeout(statusTimer);
+                apiStatusBar.classList.remove("ready", "offline");
+                apiStatusText.textContent = "Connecting to backend API (waking service if asleep)...";
+                apiRetryBtn.style.display = "none";
+                pollApiStatus();
+            });
+        }
+
+        pollApiStatus();
+
         $("#loginFormAction").on("submit", function (e) {
             e.preventDefault();
             const identifier = $("#loginEmail").val().trim();
+            const submitBtn = $("#loginSubmitBtn");
+            submitBtn.prop("disabled", true).text("Signing in (waking API if needed)...");
+
             $.ajax({
                 url: "/api/auth/login",
                 type: "POST",
+                timeout: 80000,
                 contentType: "application/json",
                 data: JSON.stringify({
                     Email: identifier,
@@ -238,6 +351,7 @@
                 error: function (xhr) {
                     const msg = xhr.responseJSON?.error || xhr.responseJSON?.Error || "Login failed.";
                     toastr.error(msg);
+                    submitBtn.prop("disabled", false).text("Sign In");
                 }
             });
         });

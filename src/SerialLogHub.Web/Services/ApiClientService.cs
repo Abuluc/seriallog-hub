@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -9,6 +10,7 @@ public class ApiClientService
 {
     private const string DefaultRouteCulture = "en-US";
     private const string OperatorEmailHeaderName = "X-OPERATOR-EMAIL";
+    private const int MaxColdStartAttempts = 4;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -18,17 +20,108 @@ public class ApiClientService
     private readonly IConfiguration _configuration;
     private readonly ILogger<ApiClientService> _logger;
     private readonly IHttpContextAccessor? _httpContextAccessor;
+    private readonly TimeSpan _retryBaseDelay;
 
     public ApiClientService(
         HttpClient httpClient,
         IConfiguration configuration,
         ILogger<ApiClientService> logger,
-        IHttpContextAccessor? httpContextAccessor = null)
+        IHttpContextAccessor? httpContextAccessor = null,
+        TimeSpan? retryBaseDelay = null)
     {
         _httpClient = httpClient;
         _configuration = configuration;
         _logger = logger;
         _httpContextAccessor = httpContextAccessor;
+        _retryBaseDelay = retryBaseDelay ?? TimeSpan.FromSeconds(2);
+    }
+
+    public async Task<(bool IsReady, int? StatusCode, string Message)> CheckApiHealthAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync("health", ct);
+            if (response.IsSuccessStatusCode)
+            {
+                return (true, (int)response.StatusCode, "Backend API Online");
+            }
+
+            return (false, (int)response.StatusCode, "Waking up backend API...");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (false, null, "Waking up backend API...");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            _logger.LogDebug(ex, "Backend API health probe not ready yet.");
+            return (false, null, "Waking up backend API...");
+        }
+    }
+
+    private static bool IsTransientColdStartStatus(HttpStatusCode statusCode)
+    {
+        return statusCode is HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout
+            or HttpStatusCode.RequestTimeout;
+    }
+
+    private async Task<HttpResponseMessage> SendWithColdStartRetryAsync(
+        Func<HttpRequestMessage> requestFactory,
+        CancellationToken ct)
+    {
+        HttpResponseMessage? lastResponse = null;
+
+        for (int attempt = 1; attempt <= MaxColdStartAttempts; attempt++)
+        {
+            try
+            {
+                using var req = requestFactory();
+                var response = await _httpClient.SendAsync(req, ct);
+
+                if (!IsTransientColdStartStatus(response.StatusCode) || attempt == MaxColdStartAttempts)
+                {
+                    return response;
+                }
+
+                _logger.LogWarning(
+                    "Backend API returned transient cold-start HTTP {StatusCode} on attempt {Attempt}/{MaxAttempts}. Retrying...",
+                    (int)response.StatusCode, attempt, MaxColdStartAttempts);
+
+                lastResponse = response;
+            }
+            catch (HttpRequestException ex) when (attempt < MaxColdStartAttempts && !ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Transient network error reaching Backend API on attempt {Attempt}/{MaxAttempts}. Retrying...",
+                    attempt, MaxColdStartAttempts);
+            }
+            catch (TaskCanceledException ex) when (attempt < MaxColdStartAttempts && !ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Per-attempt timeout reaching Backend API on attempt {Attempt}/{MaxAttempts}. Retrying...",
+                    attempt, MaxColdStartAttempts);
+            }
+
+            if (lastResponse != null)
+            {
+                lastResponse.Dispose();
+                lastResponse = null;
+            }
+
+            TimeSpan delay = TimeSpan.FromTicks(_retryBaseDelay.Ticks * attempt);
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, ct);
+            }
+        }
+
+        // Unreachable in practice because loop returns on final attempt or throws on final exception
+        using var finalReq = requestFactory();
+        return await _httpClient.SendAsync(finalReq, ct);
     }
 
     private HttpRequestMessage CreateScopedRequest(HttpMethod method, string relativeUri, string operatorEmail, HttpContent? content = null)
@@ -77,14 +170,18 @@ public class ApiClientService
             ResetPasswordToken = "none"
         };
 
-        using var response = await _httpClient.PostAsJsonAsync("Auth/login", payload, ct);
+        using var response = await SendWithColdStartRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Post, "Auth/login") { Content = JsonContent.Create(payload) },
+            ct);
         string content = await response.Content.ReadAsStringAsync(ct);
         return (response.IsSuccessStatusCode, content);
     }
 
     public async Task<(bool Success, string Content)> RegisterAsync(UserModel model, CancellationToken ct = default)
     {
-        using var response = await _httpClient.PostAsJsonAsync($"auth/{DefaultRouteCulture}/register", model, ct);
+        using var response = await SendWithColdStartRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Post, $"auth/{DefaultRouteCulture}/register") { Content = JsonContent.Create(model) },
+            ct);
         string content = await response.Content.ReadAsStringAsync(ct);
         return (response.IsSuccessStatusCode, content);
     }
@@ -119,8 +216,12 @@ public class ApiClientService
     public async Task<(bool Success, string Content)> SendResetMailAsync(string email, CancellationToken ct = default)
     {
         string json = JsonSerializer.Serialize(email);
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var response = await _httpClient.PostAsync($"Auth/{DefaultRouteCulture}/SendResetMail", content, ct);
+        using var response = await SendWithColdStartRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Post, $"Auth/{DefaultRouteCulture}/SendResetMail")
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            },
+            ct);
         string body = await response.Content.ReadAsStringAsync(ct);
         return (response.IsSuccessStatusCode, body);
     }
